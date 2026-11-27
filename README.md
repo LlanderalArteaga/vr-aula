@@ -1,4 +1,4 @@
-# 3.2 Interacción virtual
+# Aula virtual 3.2 — integración de monitoreo remoto 3.3
 
 Laboratorio universitario de realidad virtual para clasificar figuras geométricas mediante seguimiento de manos y simulación de cuerpos rígidos. La persona toma cada figura con un gesto de pinza, la mueve y la suelta en el recipiente de su categoría. La gravedad, las colisiones y la fricción determinan cómo cae y se acomoda.
 
@@ -19,10 +19,11 @@ La ambientación representa un laboratorio universitario de prototipado de **7.2
 
 1. Abre la página en Meta Quest Browser y entra a VR. El navegador debe permitir `immersive-vr` y seguimiento de manos.
 2. Muestra una o ambas manos. El panel del laboratorio indica si fueron detectadas.
-3. Haz pinza sobre **COMENZAR** en el panel 3D. El cronómetro empieza en ese momento.
+3. Haz pinza sobre **COMENZAR** en el panel 3D. El aula crea un intento en la API y solo comienza cuando recibe la confirmación. Una respuesta de inicio perdida puede dejar un intento abierto en el servidor; el aula no repite automáticamente esa solicitud.
 4. Apunta con el rayo de una mano, mantén la pinza para tomar una figura, llévala al recipiente de su categoría y suéltala.
-5. Espera a que la pieza quede estable. Solo entonces se confirma un acierto o un depósito equivocado.
-6. Usa **REINICIAR** para volver a repartir las piezas y limpiar los contadores. Si sales de VR durante una partida, el cronómetro se pausa; al entrar de nuevo, puedes reanudar.
+5. Espera a que la pieza quede estable. El aula envía una clasificación con UUID; el score cambia solo después de la respuesta confirmada por el servidor. Un error confirmado se cuenta una vez y la pieza se puede recuperar y volver a intentar.
+6. **REINICIAR** vuelve a distribuir las piezas. Si hay eventos pendientes, primero los reintenta y no restablece la escena mientras sigan sin confirmación; cuando se hayan vaciado, pulsa **REINICIAR** otra vez para cancelar el intento activo y redistribuir. No se crea una partida nueva automáticamente.
+7. Si sales de VR, se pausa el cronómetro local, pero el tiempo de RDS sigue transcurriendo desde que se creó el intento. Al reanudar, el aula consulta el dashboard REST y ajusta el reloj local; cada evento confirmado y el resultado final también lo resincronizan. El SQL no tiene operaciones de pausa/reanudación, así que la duración persistida incluye las pausas.
 
 La figura no se teletransporta al recipiente. Al soltarla vuelve a ser un cuerpo dinámico, continúa sometida a gravedad y puede rebotar o chocar con otras superficies. Las piezas correctamente clasificadas quedan bloqueadas y se cuentan una sola vez.
 
@@ -57,7 +58,7 @@ Las versiones de Three.js y cannon-es están fijadas en el **import map de `inde
 
 ## Arquitectura
 
-La aplicación conserva una fuente de verdad para el estado de la partida y para cada pieza. Cada pieza relaciona un ID único, categoría, malla, cuerpo físico, estado, mesa de origen y recipiente asignado. Los indicadores `classified` y `counted`, junto con una validación que sale si la pieza ya fue clasificada, evitan que contactos repetidos sumen más de un acierto.
+La escena conserva su fuente de verdad física para cada pieza; el backend es la fuente de verdad del score persistido. Cada pieza relaciona un ID único, categoría, malla, cuerpo físico, estado, mesa de origen y recipiente asignado. `classificationPending`, `classified` y `counted` impiden duplicar una clasificación estabilizada. La pieza se bloquea como clasificada solo tras una respuesta correcta confirmada por MySQL.
 
 | Archivo o carpeta | Responsabilidad |
 |---|---|
@@ -74,6 +75,10 @@ La aplicación conserva una fuente de verdad para el estado de la partida y para
 | `src/ui/vrPanel.js`, `src/ui/canvasUi.js` | Panel y controles dentro de VR, dibujados como contenido 3D y texturas; no son ventanas HTML superpuestas. |
 | `src/audio/feedback.js` | Tonos breves de acierto, error y finalización generados con Web Audio. |
 | `src/effects/celebration.js` | Confeti tridimensional al completar el reto. |
+| `src/monitoring/config.js` | URL pública del proxy REST y timeout de solicitudes. |
+| `src/monitoring/apiClient.js` | Fetch JSON, validación de respuestas y llamadas a los contratos REST existentes. |
+| `src/monitoring/classification.js` | Correspondencia estable entre las veinte piezas y los cuatro IDs SQL de contenedor. |
+| `src/monitoring/attemptSession.js` | Token solo en memoria, cola FIFO, UUID, reintentos, cancelación y finalización idempotentes. |
 
 La física y el renderizado se actualizan desde el ciclo de animación de Three.js. Las mallas visibles se sincronizan con sus cuerpos de cannon-es después del paso físico.
 
@@ -84,9 +89,9 @@ La física y el renderizado se actualizan desde el ciclo de animación de Three.
 - Cubos y esferas usan colisionadores sencillos. Pirámides y prismas usan formas convexas aproximadas para mantener bajo el costo de cálculo.
 - Al tomar una pieza, su cuerpo permanece dinámico y un resorte amortiguado la guía hacia una pose de mano suavizada, aplicado en cada paso físico. No se teletransporta ni se desconecta del mundo físico; la gravedad y las colisiones con mesas y recipientes siguen activas durante el agarre. Al soltarla, el motor deja de actuar y la pieza continúa con gravedad y colisiones.
 - Un objeto se valida después de quedar suficientemente quieto. La categoría debe coincidir con el recipiente asignado y el objeto debe estar dentro de su zona útil. No se cuenta solo por tocar el recipiente.
-- Una colocación correcta suma una unidad y bloquea la pieza. Un recipiente equivocado genera un aviso y suma un error una sola vez por intento; la figura puede recuperarse y probarse otra vez.
+- Una clasificación correcta suma una unidad y bloquea la pieza después de confirmación del servidor. Un recipiente equivocado produce feedback físico inmediato, pero suma un error solo al confirmarse por API; después la figura puede recuperarse y probarse otra vez.
 - Una pieza fuera de los recipientes no se pierde: el marcador de recuperación ayuda a localizarla y volver a tomarla.
-- La precisión se calcula como `aciertos / intentos confirmados × 100`. El tiempo de cada categoría se mide desde **COMENZAR** hasta su quinto acierto. Al salir de VR, el cronómetro se pausa.
+- La precisión se calcula como `aciertos / intentos confirmados × 100`. El tiempo de cada categoría usa el quinto acierto confirmado por el servidor. Al salir de VR se pausa solo la visualización local; el tiempo persistido sigue avanzando.
 
 Estas decisiones priorizan una interacción estable en un visor autónomo. Los colisionadores de las formas complejas son aproximaciones; los lanzamientos muy rápidos y las pilas de piezas pueden comportarse distinto de un objeto físico real.
 
@@ -94,7 +99,9 @@ Estas decisiones priorizan una interacción estable en un visor autónomo. Los c
 
 1. Abre esta carpeta en Visual Studio Code.
 2. Inicia `index.html` con Live Server.
-3. Consulta la portada y la vista previa. Si hay un problema de carga, revisa **Console** y **Network** en las herramientas del navegador: los errores de CDN, import map, rutas y CORS suelen aparecer ahí.
+3. Ejecuta la suite local con `npm.cmd test` (Node.js integrado, sin dependencias externas).
+4. Consulta la portada y la vista previa. Las llamadas REST de escritura están sujetas al CORS del backend, que autoriza el origen publicado de GitHub Pages; Live Server usa otro origen y puede recibir un error CORS. Las pruebas automatizadas simulan Fetch y no escriben en AWS/RDS.
+5. Si hay un problema de carga, revisa **Console** y **Network** en las herramientas del navegador: errores de CDN, import map, rutas y CORS aparecen ahí.
 
 Para usar VR, abre la URL HTTPS publicada directamente en Meta Quest Browser y comienza la sesión mediante el botón de la página. La sesión necesita la acción explícita del usuario y seguimiento de manos disponible.
 
@@ -133,4 +140,30 @@ La escena, las figuras, las mesas, los recipientes, el panel, el marcador de rec
 
 ## Alcance y limitaciones
 
-La aplicación es estática: no necesita backend, base de datos ni guarda partidas. El movimiento, la gravedad, el agarre, el conteo, el reinicio y los mensajes se ejecutan en el navegador. La vista previa de escritorio no sustituye una sesión inmersiva ni permite afirmar que el seguimiento funciona en el visor. El rendimiento y los casos de colisión complejos dependen del navegador y del dispositivo donde se ejecute.
+La aplicación sigue siendo estática y no incluye credenciales de MySQL. La API requiere conexión para comenzar y confirmar resultados. La cola y el token viven en memoria: si se cierra o recarga la pestaña inesperadamente, el navegador no puede garantizar el envío de eventos pendientes ni cancelar el intento. No se usa `beforeunload` para enviar operaciones no confiables. El backend no tiene endpoint para pausar; por ello la duración guardada por RDS avanza durante pausas de VR y desconexiones. La vista previa de escritorio no sustituye una sesión inmersiva ni permite afirmar que el seguimiento funciona en el visor.
+
+## Pruebas automatizadas de la integración
+
+Con Node.js 24 o compatible, desde esta carpeta ejecuta:
+
+```powershell
+npm.cmd test
+```
+
+Las pruebas mockean Fetch para validar contratos, doble inicio, clasificación, UUID, reintentos, orden de cola, aislamiento entre intentos, cancelación y finalización. También revisan que se mantengan los parámetros de reposo, gravedad, paso físico, categorías y distribución. No realizan solicitudes de escritura contra el backend ni RDS.
+
+## Publicación y prueba manual posterior
+
+1. Revisa `git status --short --branch` y ejecuta `npm.cmd test` en `practica-3-3`.
+2. Inspecciona el diff; conserva el repositorio existente y no agregues `.env`, tokens ni archivos de infraestructura.
+3. Cuando autorices la publicación, desde `vr-aula` agrega solo estos archivos y crea el commit:
+
+   ```powershell
+   git add README.md package.json src/monitoring src/interaction/interactionController.js src/main.js src/scene/labScene.js src/state/labState.js src/ui/canvasUi.js src/ui/vrPanel.js tests
+   git commit -m "Integra el aula con monitoreo remoto"
+   ```
+
+4. Este checkout no tenía remoto configurado al preparar esta integración. Cuando decidas publicar, configura `origin` con el repositorio de aula existente `https://github.com/LlanderalArteaga/Interaccion_virtual.git` si sigue siendo el destino correcto y publica la rama: `git push -u origin practica-3-3`. No inicialices otro repositorio.
+5. Abre un PR de `practica-3-3` hacia la rama configurada para GitHub Pages (`main`, si sigue configurada así), revisa y fusiona. Comprueba en **Settings → Pages** que use `/(root)`.
+6. Abre la URL de Pages en Chrome y en Meta Quest Browser; comprueba que COMENZAR espere la respuesta 201, que el WSS del dashboard reciba el nuevo intento y que cada evento se registre una vez.
+7. Verifica un error y una recuperación, una caída temporal de red con reintento del mismo UUID, cancelación por REINICIAR, finalización 20/20 y recuperación después de salir y reanudar VR. Marca como no probada cualquier interacción que no ejecutes en el visor.

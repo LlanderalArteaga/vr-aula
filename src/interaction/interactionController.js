@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { CANNON } from '../physics/physicsWorld.js';
 import { formatTime, getCategoryProgress, getElapsedMs, getProgress, LAB_CONFIG, resetScore, setMessage } from '../state/labState.js';
+import { getClassificationForPiece, getContainerIdForBin } from '../monitoring/classification.js';
 
 const THROW_SPEED_LIMIT = 4.2;
 const HOLD_TARGET_FILTER_RATE = 13;
@@ -23,12 +24,13 @@ function limitBodyVector(vector, maximumLength) {
 }
 
 export class InteractionController {
-	constructor(state, panel, audio, physicsWorld, resetLayout) {
+	constructor(state, panel, audio, physicsWorld, resetLayout, onClassificationSettled = () => {}) {
 		this.state = state;
 		this.panel = panel;
 		this.audio = audio;
 		this.physicsWorld = physicsWorld;
 		this.resetLayout = resetLayout;
+		this.onClassificationSettled = onClassificationSettled;
 		this.raycaster = new THREE.Raycaster();
 		this.raycaster.near = 0;
 		this.raycaster.far = LAB_CONFIG.maxRayDistance;
@@ -86,8 +88,10 @@ export class InteractionController {
 	}
 
 	startSession(now) {
-		this.state.phase = this.state.phase === 'complete' ? 'complete' : this.state.timer.elapsedMs > 0 ? 'paused' : 'ready';
-		if (this.state.phase !== 'complete') {
+		this.state.phase = this.state.phase === 'complete' ? 'complete'
+			: this.state.phase === 'finalizing' ? 'finalizing'
+				: this.state.timer.elapsedMs > 0 ? 'paused' : 'ready';
+		if (this.state.phase !== 'complete' && this.state.phase !== 'finalizing') {
 			this.state.timer.running = false;
 			this.state.timer.lastTick = now;
 			setMessage(this.state, this.state.hands.count ? 'Haz pinza para tomar una figura; al soltarla, la gravedad y las colisiones actúan.' : 'Muestra tus manos para comenzar.', 'info', now);
@@ -95,7 +99,8 @@ export class InteractionController {
 	}
 
 	startChallenge(now = performance.now()) {
-		if (!this.state.xr.session || this.state.phase === 'complete' || this.state.phase === 'active') return;
+		if (!this.state.xr.session || this.state.phase === 'complete' || this.state.phase === 'active'
+			|| this.state.phase === 'finalizing' || this.state.phase === 'resetting') return;
 		this.state.phase = 'active';
 		this.state.timer.lastTick = now;
 		this.state.timer.running = true;
@@ -105,7 +110,7 @@ export class InteractionController {
 	endSession(now) {
 		this.#pauseTimer(now);
 		this.#releaseForTrackingLoss();
-		if (this.state.phase !== 'complete') {
+		if (this.state.phase !== 'complete' && this.state.phase !== 'finalizing') {
 			this.state.phase = this.state.timer.elapsedMs > 0 ? 'paused' : 'ready';
 			setMessage(this.state, 'Sesión pausada. Vuelve a entrar a VR para continuar.', 'info', now);
 		}
@@ -143,7 +148,7 @@ export class InteractionController {
 	#findPieceHit() {
 		let closest = null;
 		for (const piece of this.state.pieces) {
-			if (piece.classified) continue;
+			if (piece.classified || piece.classificationPending) continue;
 			let hit = this.raycaster.intersectObject(piece.mesh, false)[0];
 			if (piece.recoveryMarker.visible) {
 				piece.recoveryMarker.updateWorldMatrix(true, true);
@@ -160,12 +165,13 @@ export class InteractionController {
 	}
 
 	#beginGrab(piece, hand, hit, now) {
-		if (piece.classified || this.state.selectedPieceId !== null) return;
+		if (piece.classified || piece.classificationPending || this.state.selectedPieceId !== null) return;
 		this.state.selectedPieceId = piece.id;
 		this.state.selectedBy = hand.side;
 		piece.status = 'held';
 		piece.restingSince = null;
 		piece.wrongFeedbackShown = false;
+		piece.classificationSyncError = false;
 		// El cuerpo permanece dinámico: conserva gravedad y respuesta a colisiones durante el agarre.
 		piece.body.velocity.set(0, 0, 0);
 		piece.body.angularVelocity.set(0, 0, 0);
@@ -274,9 +280,10 @@ export class InteractionController {
 	}
 
 	checkWrongBinSettling(now) {
-		if (this.state.phase !== 'active') return;
+		if (this.state.phase !== 'active' || this.state.remote.resetting) return;
 		for (const piece of this.state.pieces) {
-			if (piece.classified || piece.status === 'held' || piece.status === 'available') continue;
+			if (piece.classified || piece.classificationPending || piece.classificationSyncError
+				|| piece.status === 'held' || piece.status === 'available') continue;
 			const bin = this.#findContainingBin(piece);
 			const pyramidProfile = piece.categoryId === 'pyramid' ? PYRAMID_REST_PROFILE : null;
 			const linearLimit = pyramidProfile?.linearSpeed ?? REST_LINEAR_SPEED;
@@ -293,7 +300,7 @@ export class InteractionController {
 			if (piece.status !== 'error') piece.status = 'stabilizing';
 			if (now - piece.restingSince < confirmMs) continue;
 			if (bin?.id === piece.assignedBinId) {
-				this.#classifyPiece(piece, now);
+				this.#queueClassification(piece, bin, now);
 				continue;
 			}
 			// El aviso de error se muestra una sola vez, pero la pieza se sigue
@@ -304,17 +311,43 @@ export class InteractionController {
 			}
 			piece.status = bin ? 'error' : piece.body.position.y < 0.24 ? 'recoverable' : 'error';
 			piece.wrongFeedbackShown = true;
-			if (bin) {
-				this.state.score.attempts += 1;
-				this.state.score.errors += 1;
-			}
 			piece.material.emissive.set('#9b2929');
 			this.audio.playError();
 			const locationMessage = bin
 				? `Esa figura no corresponde a ${bin.name}.`
 				: 'La figura quedó fuera de su recipiente.';
 			const targetBin = this.state.bins.find(item => item.id === piece.assignedBinId);
-			setMessage(this.state, `${locationMessage} Tómala de nuevo y llévala al recipiente ${targetBin?.name ?? piece.name}.`, 'error', now);
+			if (bin) {
+				this.#queueClassification(piece, bin, now);
+			} else {
+				setMessage(this.state, `${locationMessage} Tómala de nuevo y llévala al recipiente ${targetBin?.name ?? piece.name}.`, 'error', now);
+			}
+		}
+	}
+
+	#queueClassification(piece, bin, now) {
+		if (piece.classified || piece.classificationPending) return;
+		const identity = getClassificationForPiece(piece);
+		piece.classificationPending = true;
+		piece.pendingBinId = bin.id;
+		piece.status = 'sync-pending';
+		piece.restingSince = null;
+		setMessage(this.state, `${piece.name} estable. Esperando confirmación del servidor…`, 'info', now);
+		try {
+			const result = this.onClassificationSettled({
+				pieceId: piece.id,
+				codigo: identity.code,
+				id_contenedor: getContainerIdForBin(bin.id)
+			});
+			Promise.resolve(result).catch(error => {
+				setMessage(this.state, `La clasificación sigue pendiente: ${error.message}`, 'error');
+			});
+		} catch (error) {
+			piece.classificationPending = false;
+			piece.pendingBinId = null;
+			piece.classificationSyncError = true;
+			piece.status = 'error';
+			setMessage(this.state, `No se pudo poner la clasificación en cola: ${error.message}`, 'error', now);
 		}
 	}
 
@@ -343,7 +376,48 @@ export class InteractionController {
 		});
 	}
 
-	#classifyPiece(piece, now) {
+	confirmClassification(pieceId, event, now = performance.now()) {
+		const piece = this.state.pieces.find(item => item.id === pieceId);
+		if (!piece || !piece.classificationPending || piece.classified) return false;
+		const attemptedBinId = piece.pendingBinId;
+		piece.classificationPending = false;
+		piece.pendingBinId = null;
+		this.state.score.attempts += 1;
+		this.#syncTimerFromServer(event.tiempo_transcurrido_ms, now);
+		if (event.es_correcto) {
+			this.#classifyPiece(piece, event, now);
+		} else {
+			this.state.score.errors += 1;
+			piece.status = 'error';
+			piece.wrongFeedbackShown = true;
+			piece.material.emissive.set('#9b2929');
+			const bin = this.state.bins.find(item => item.id === attemptedBinId);
+			const targetBin = this.state.bins.find(item => item.id === piece.assignedBinId);
+			setMessage(this.state, `Error confirmado por el servidor: esa figura no corresponde a ${bin?.name ?? 'ese recipiente'}. Tómala y vuelve a intentarlo en ${targetBin?.name ?? 'su recipiente'}.`, 'error', now);
+		}
+		return true;
+	}
+
+	confirmAttemptFinalized(summary, now = performance.now()) {
+		this.synchronizeTimer(summary.tiempo_transcurrido_ms, now);
+		this.state.timer.running = false;
+		this.state.phase = 'complete';
+		this.audio.playFinish();
+		setMessage(this.state, `Servidor confirmó el resultado final en ${formatTime(this.state.timer.elapsedMs)}. Clasificaste las veinte figuras.`, 'success', now);
+	}
+
+	synchronizeTimer(serverElapsed, now = performance.now()) {
+		this.#syncTimerFromServer(serverElapsed, now);
+	}
+
+	#syncTimerFromServer(serverElapsed, now) {
+		const elapsed = Number(serverElapsed);
+		if (!Number.isFinite(elapsed) || elapsed < 0) return;
+		this.state.timer.elapsedMs = elapsed;
+		this.state.timer.lastTick = now;
+	}
+
+	#classifyPiece(piece, event, now) {
 		if (piece.classified || piece.counted) return;
 		piece.classified = true;
 		piece.counted = true;
@@ -354,19 +428,15 @@ export class InteractionController {
 		piece.body.velocity.set(0, 0, 0);
 		piece.body.angularVelocity.set(0, 0, 0);
 		this.#setBodyType(piece.body, CANNON.Body.STATIC, 0);
-		this.state.score.attempts += 1;
 		const progress = getProgress(this.state);
-		if (progress === this.state.pieces.length) this.audio.playFinish();
-		else this.audio.playSuccess();
-		if (progress === this.state.pieces.length) this.advanceTimer(now);
-		const elapsedMs = getElapsedMs(this.state, now);
+		this.audio.playSuccess();
+		const elapsedMs = Number(event.tiempo_transcurrido_ms);
 		if (getCategoryProgress(this.state, piece.categoryId) === 5 && this.state.score.binFinishMs[piece.categoryId] === null) {
 			this.state.score.binFinishMs[piece.categoryId] = elapsedMs;
 		}
 		if (progress === this.state.pieces.length) {
-			this.state.timer.running = false;
-			this.state.phase = 'complete';
-			setMessage(this.state, `Laboratorio completado en ${formatTime(getElapsedMs(this.state, now))}. Clasificaste las veinte figuras.`, 'success', now);
+			this.state.phase = 'finalizing';
+			setMessage(this.state, 'Veinte aciertos confirmados. Esperando la confirmación de finalización del servidor…', 'info', now);
 			return;
 		}
 		setMessage(this.state, `${piece.name} en su recipiente correcto. Progreso: ${progress}/20.`, 'success', now);

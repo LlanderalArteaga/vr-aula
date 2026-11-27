@@ -1,4 +1,4 @@
-import { createLabState, setMessage } from './state/labState.js';
+import { createLabState, resetScore, setMessage } from './state/labState.js';
 import { createLabScene } from './scene/labScene.js';
 import { HandTracking } from './xr/handTracking.js';
 import { createSessionControls } from './xr/session.js';
@@ -6,6 +6,8 @@ import { InteractionController } from './interaction/interactionController.js';
 import { createVrPanel } from './ui/vrPanel.js';
 import { FeedbackAudio } from './audio/feedback.js';
 import { createCelebration } from './effects/celebration.js';
+import { VrApiClient } from './monitoring/apiClient.js';
+import { AttemptSession } from './monitoring/attemptSession.js';
 
 const state = createLabState();
 const elements = {
@@ -24,6 +26,8 @@ let interaction;
 let audio;
 let celebration;
 let sessionControls;
+let monitoringSession;
+let resetInProgress = false;
 let landingResetHandler;
 let previousHandCount = -1;
 let lastHudUpdateAt = 0;
@@ -52,12 +56,75 @@ try {
 	
 	panel = createVrPanel(app.scene, {
 		getState: () => state,
-		reset: () => interaction.reset(performance.now()),
-		begin: () => interaction.startChallenge(performance.now()),
+		reset: () => resetChallenge(performance.now()),
+		begin: () => beginChallenge(performance.now()),
 		exit: () => state.xr.session?.end().catch(error => setMessage(state, `No se pudo finalizar la sesión VR: ${error.message}`, 'error'))
 	});
-	interaction = new InteractionController(state, panel, audio, app.physicsWorld, app.resetLayout);
-	landingResetHandler = () => interaction.reset(performance.now());
+	monitoringSession = new AttemptSession(new VrApiClient(), {
+		onStatus: (status, detail) => {
+			state.remote.status = status;
+			state.remote.attemptId = detail.attempt?.id_intento ?? state.remote.attemptId;
+			state.remote.pendingCount = detail.pendingCount;
+			if (status === 'active' || status === 'finalized' || status === 'cancelled') state.remote.connectionError = false;
+			state.ui.revision += 1;
+		},
+		onError: (error, operation, detail) => {
+			state.remote.status = 'error';
+			state.remote.connectionError = true;
+			state.remote.pendingCount = detail.pendingCount;
+			state.remote.attemptId = detail.attempt?.id_intento ?? state.remote.attemptId;
+			state.ui.revision += 1;
+			const message = operation === 'start'
+				? 'No se confirmó el inicio. El ejercicio no comenzó; revisa la conexión antes de intentar crear otro intento.'
+				: operation === 'event'
+					? 'Hay una clasificación sin confirmar. Se conserva en la cola y se reintentará con la misma clave.'
+					: operation === 'cancel'
+						? 'No se confirmó la cancelación. El escenario sigue intacto; puedes volver a intentarlo.'
+						: operation === 'finalize'
+							? 'Falta la confirmación de finalización del servidor; se volverá a intentar.'
+							: operation === 'read-time'
+								? 'No se pudo resincronizar el tiempo con la API al reanudar; el intento continúa con el reloj local.'
+							: 'La API no pudo confirmar el estado remoto.';
+			setMessage(state, message, 'error');
+		},
+		onAttemptCreated: ({ id_intento }) => {
+			state.remote.attemptId = id_intento;
+			state.remote.pendingCount = 0;
+			state.remote.connectionError = false;
+			resetScore(state);
+			state.timer.elapsedMs = 0;
+			state.timer.running = false;
+			state.timer.lastTick = performance.now();
+			setMessage(state, `Intento ${id_intento} creado por el servidor. El ejercicio ya puede comenzar.`, 'success');
+		},
+		onTimerSync: summary => interaction.synchronizeTimer(summary.tiempo_transcurrido_ms, performance.now()),
+		onEventConfirmed: (event, detail) => {
+			state.remote.pendingCount = monitoringSession.pendingCount;
+			state.remote.connectionError = false;
+			interaction.confirmClassification(detail.pieceId, event, performance.now());
+		},
+		onAttemptFinalized: summary => {
+			state.remote.status = 'finalized';
+			state.remote.pendingCount = 0;
+			state.remote.connectionError = false;
+			interaction.confirmAttemptFinalized(summary, performance.now());
+		},
+		onAttemptCancelled: summary => {
+			state.remote.status = 'cancelled';
+			state.remote.pendingCount = 0;
+			state.remote.connectionError = false;
+			state.remote.attemptId = summary.id_intento;
+			state.ui.revision += 1;
+		}
+	});
+	interaction = new InteractionController(state, panel, audio, app.physicsWorld, app.resetLayout, classification => {
+		const pending = monitoringSession.enqueueClassification(classification);
+		state.remote.pendingCount = monitoringSession.pendingCount;
+		state.remote.status = 'pending';
+		state.ui.revision += 1;
+		return pending;
+	});
+	landingResetHandler = () => resetChallenge(performance.now());
 	elements.resetButton?.addEventListener('click', landingResetHandler);
 	handTracking = new HandTracking(app.scene, state, side => interaction.onTrackingLost(side));
 
@@ -149,8 +216,71 @@ function showLoadError(message) {
 	elements.compatibilityStatus.textContent = 'El laboratorio no terminó de cargar. Revisa Console y Network del navegador.';
 }
 
+async function beginChallenge(now) {
+	if (!state.xr.session || state.phase === 'active' || state.phase === 'complete' || state.phase === 'finalizing' || state.phase === 'resetting') return;
+	if (monitoringSession.hasActiveAttempt) {
+		try {
+			await monitoringSession.refreshServerTime();
+		} catch {
+			// Se reanuda con el reloj local; el panel indica que no se pudo sincronizar.
+		}
+		interaction.startChallenge(performance.now());
+		return;
+	}
+	try {
+		await monitoringSession.startAttempt();
+		if (state.xr.session) interaction.startChallenge(performance.now());
+		else {
+			state.phase = 'paused';
+			state.timer.running = false;
+			setMessage(state, 'El intento quedó activo en el servidor. Vuelve a entrar a VR y pulsa REANUDAR.', 'info');
+		}
+	} catch {
+		// AttemptSession actualiza el indicador y el mensaje sin simular un inicio local.
+	}
+}
+
+async function resetChallenge(now) {
+	if (resetInProgress) return;
+	if (monitoringSession?.isStarting) {
+		setMessage(state, 'El servidor está respondiendo al inicio. Espera antes de reiniciar.', 'info', now);
+		return;
+	}
+	if (monitoringSession?.isFinalizing) {
+		monitoringSession.retryPending();
+		setMessage(state, 'Esperando la confirmación de finalización del servidor; todavía no se redistribuyeron las piezas.', 'info', now);
+		return;
+	}
+	if (monitoringSession?.pendingCount) {
+		monitoringSession.retryPending();
+		setMessage(state, `Hay ${monitoringSession.pendingCount} evento(s) pendiente(s). Se reintentan antes del reinicio; el escenario aún no se ha restablecido.`, 'info', now);
+		return;
+	}
+	resetInProgress = true;
+	const previousPhase = state.phase;
+	if (monitoringSession?.hasActiveAttempt) {
+		state.phase = 'resetting';
+		state.remote.resetting = true;
+		state.ui.revision += 1;
+		try {
+			const result = await monitoringSession.cancelActive();
+			if (result === 'FINALIZANDO') throw new Error('La finalización aún no se confirma.');
+		} catch (error) {
+			state.phase = previousPhase;
+			state.remote.resetting = false;
+			setMessage(state, `${error.message} El escenario no se reinició.`, 'error');
+			resetInProgress = false;
+			return;
+		}
+	}
+	state.remote.resetting = false;
+	interaction.reset(performance.now());
+	resetInProgress = false;
+}
+
 function disposeApp() {
 	clearTimeout(handCheckTimer);
+	monitoringSession?.dispose();
 	app?.renderer.setAnimationLoop(null);
 	if (app?.renderer.xr.getSession()) app.renderer.xr.getSession().end().catch(() => {});
 	sessionControls?.dispose();

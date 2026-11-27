@@ -340,6 +340,8 @@ function createPieces(scene, world, objectMaterial) {
 				assignedBinId: category.id,
 				classified: false,
 				counted: false,
+				classificationPending: false,
+				classificationSyncError: false,
 				restingSince: null,
 				wrongFeedbackShown: false,
 				startPosition: new THREE.Vector3(),
@@ -368,6 +370,8 @@ function resetPieceLayout(pieces, stations) {
 			piece.status = 'available';
 			piece.classified = false;
 			piece.counted = false;
+			piece.classificationPending = false;
+			piece.classificationSyncError = false;
 			piece.restingSince = null;
 			piece.wrongFeedbackShown = false;
 			piece.recoveryMarker.visible = false;

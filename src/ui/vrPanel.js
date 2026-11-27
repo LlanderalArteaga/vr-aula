@@ -25,6 +25,7 @@ export function createVrPanel(scene, actions) {
 	let lastRevision = -1;
 	let lastTimeSecond = -1;
 	let lastProgressSignature = '';
+	let lastRemoteSignature = '';
 	let hoveredControlId = null;
 	let lastBeginLabel = getBeginLabel(actions.getState());
 	return {
@@ -39,12 +40,14 @@ export function createVrPanel(scene, actions) {
 			}
 			const timeSecond = Math.floor(now / 1000);
 			const progressSignature = state.pieces.map(piece => piece.classified ? '1' : '0').join('');
-			if (lastRevision !== state.ui.revision || lastTimeSecond !== timeSecond || lastProgressSignature !== progressSignature) {
+			const remoteSignature = [state.remote?.status, state.remote?.attemptId, state.remote?.pendingCount, state.remote?.connectionError].join(':');
+			if (lastRevision !== state.ui.revision || lastTimeSecond !== timeSecond || lastProgressSignature !== progressSignature || lastRemoteSignature !== remoteSignature) {
 				drawHud(canvas, state, now);
 				texture.needsUpdate = true;
 				lastRevision = state.ui.revision;
 				lastTimeSecond = timeSecond;
 				lastProgressSignature = progressSignature;
+				lastRemoteSignature = remoteSignature;
 			}
 		},
 		setHovered(controlId) {
@@ -90,7 +93,10 @@ function createControl(id, label, x, color, action) {
 }
 
 function getBeginLabel(state) {
+	if (state.phase === 'finalizing') return 'FINALIZANDO';
+	if (state.remote?.status === 'connecting' && state.phase !== 'active') return 'CONECTANDO';
 	if (state.phase === 'active') return 'EN CURSO';
+	if (state.remote?.status === 'active' && (state.phase === 'ready' || state.phase === 'paused')) return 'REANUDAR';
 	if (state.phase === 'paused') return 'REANUDAR';
 	if (state.phase === 'complete') return 'FINALIZADO';
 	return 'COMENZAR';

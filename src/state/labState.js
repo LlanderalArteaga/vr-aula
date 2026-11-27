@@ -20,6 +20,7 @@ function createEmptyScore() {
 export function createLabState() {
 	return {
 		phase: 'ready',
+		remote: { status: 'disconnected', attemptId: null, pendingCount: 0, connectionError: false, resetting: false },
 		pieces: [],
 		bins: [],
 		tables: [],

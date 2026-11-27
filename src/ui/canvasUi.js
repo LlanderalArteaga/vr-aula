@@ -67,6 +67,20 @@ export function drawHud(canvas, state, now = performance.now()) {
 	context.font = '500 26px system-ui, sans-serif';
 	context.fillText('TIEMPO', width - 54, 236);
 
+	const remoteLabels = {
+		connecting: 'CONECTANDO', active: 'INTENTO ACTIVO', pending: 'EVENTOS PENDIENTES', finalizing: 'FINALIZANDO',
+		error: 'ERROR DE CONEXIÓN', finalized: 'INTENTO FINALIZADO', cancelled: 'INTENTO CANCELADO',
+		disconnected: 'SIN INTENTO'
+	};
+	const remoteState = state.remote?.connectionError ? 'error' : state.remote?.status ?? 'disconnected';
+	context.textAlign = 'left';
+	context.fillStyle = remoteState === 'error' ? '#ff8d88' : remoteState === 'pending' || remoteState === 'connecting' ? '#f0c875' : '#a9f0d1';
+	context.font = '700 23px system-ui, sans-serif';
+	const remoteAttempt = state.remote?.attemptId == null ? '' : ` · INTENTO ${state.remote.attemptId}`;
+	const pendingCount = Number(state.remote?.pendingCount ?? 0);
+	const pendingLabel = pendingCount ? ` · ${pendingCount} EN COLA` : '';
+	context.fillText(`API: ${remoteLabels[remoteState] ?? 'ESTADO DESCONOCIDO'}${remoteAttempt}${pendingLabel}`, 54, 290, width - 108);
+
 	context.textAlign = 'left';
 	context.fillStyle = '#d9e4df';
 	context.font = '600 28px system-ui, sans-serif';
@@ -105,7 +119,7 @@ export function drawHud(canvas, state, now = performance.now()) {
 		context.fillText('El cronometro iniciara o continuara entonces.', width / 2, 410);
 	}
 
-	const phaseLabel = state.phase === 'complete' ? 'COMPLETADO' : state.phase === 'active' ? 'EN CURSO' : state.phase === 'paused' ? 'PAUSADO' : 'PENDIENTE';
+	const phaseLabel = state.phase === 'complete' ? 'COMPLETADO' : state.phase === 'finalizing' ? 'FINALIZANDO' : state.phase === 'active' ? 'EN CURSO' : state.phase === 'paused' ? 'PAUSADO' : 'PENDIENTE';
 	context.fillStyle = state.phase === 'complete' ? '#a9f0d1' : '#dce6e3';
 	context.font = '700 25px system-ui, sans-serif';
 	context.fillText(`ESTADO: ${phaseLabel} · 4 MESAS · 4 RECIPIENTES`, 54, 480);
@@ -117,6 +131,9 @@ export function drawHud(canvas, state, now = performance.now()) {
 	context.fillText(`MANO IZQUIERDA  ${leftTracked ? 'DETECTADA' : 'NO DETECTADA'}`, 54, 535);
 	context.fillStyle = rightTracked ? '#a9f0d1' : '#f0c875';
 	context.fillText(`MANO DERECHA  ${rightTracked ? 'DETECTADA' : 'NO DETECTADA'}`, 54, 580);
+	context.fillStyle = '#9aadb1';
+	context.font = '500 19px system-ui, sans-serif';
+	context.fillText('El reloj local pausa al salir de VR; el tiempo RDS continúa.', 54, 615, width - 108);
 
 	context.textAlign = 'left';
 	context.fillStyle = '#a9f0d1';
