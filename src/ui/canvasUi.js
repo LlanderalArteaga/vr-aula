@@ -52,7 +52,7 @@ export function drawHud(canvas, state, now = performance.now()) {
 	context.textAlign = 'left';
 	context.fillStyle = '#a9f0d1';
 	context.font = '700 34px system-ui, sans-serif';
-	context.fillText('3.2 INTERACCIÓN VIRTUAL', 54, 82);
+	context.fillText('3.3 MONITOREO REMOTO', 54, 82);
 	context.fillStyle = '#f2f1eb';
 	context.font = '700 58px system-ui, sans-serif';
 	context.fillText(`${getProgress(state)} / 20`, 54, 190);

@@ -47,7 +47,7 @@ window.addEventListener('unhandledrejection', event => {
 });
 
 try {
-	app = createLabScene(elements.preview);
+	app = await createLabScene(elements.preview);
 	celebration = createCelebration(app.scene);
 	state.pieces = app.pieces;
 	state.bins = app.bins;
@@ -130,6 +130,9 @@ try {
 
 	sessionControls = createSessionControls(app.renderer, state, elements, {
 		onStart: session => {
+			const xrCamera = app.renderer.xr.getCamera();
+			xrCamera.updateMatrixWorld(true);
+			console.info('[vr-aula] Posición del visor XR en local-floor (m; altura provista por WebXR):', xrCamera.position.toArray());
 			audio.resume();
 			interaction.startSession(performance.now());
 			setMessage(state, 'Sesión inmersiva activa. Muestra tus manos para comenzar.', 'info');

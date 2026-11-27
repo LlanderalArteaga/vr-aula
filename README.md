@@ -1,4 +1,4 @@
-# Aula virtual 3.2 — integración de monitoreo remoto 3.3
+# Aula virtual 3.3 - Monitoreo remoto de entornos virtuales en tiempo real
 
 Laboratorio universitario de realidad virtual para clasificar figuras geométricas mediante seguimiento de manos y simulación de cuerpos rígidos. La persona toma cada figura con un gesto de pinza, la mueve y la suelta en el recipiente de su categoría. La gravedad, las colisiones y la fricción determinan cómo cae y se acomoda.
 
@@ -13,7 +13,8 @@ La práctica permite explorar conceptos de interacción espacial y física 3D en
 
 El reto tiene **20 figuras**: cinco cubos, cinco esferas, cinco pirámides cuadradas y cinco prismas hexagonales. Se distribuyen en **cuatro mesas en arco frente al punto inicial**, dos a cada lado, con cinco piezas cada una. Los cuatro recipientes quedan detrás del usuario para que pueda girarse y depositarlas. El panel tridimensional muestra progreso, tiempo, intentos, errores, precisión y avance por categoría.
 
-La ambientación representa un laboratorio universitario de prototipado de **7.2 × 7.2 m**. Sus paredes, piso, ventanales y luminarias se generan con geometría de Three.js. El escenario es opaco y virtual: no usa cámara, passthrough ni realidad aumentada o mixta. Este tamaño virtual no modifica el límite Guardian del visor; el área segura física se configura en Meta Quest.
+El entorno arquitectónico usa el modelo personal `assets/models/Salon.glb`, exportado desde SketchUp y conservado a su escala métrica original de aproximadamente **7.5 × 8.6 × 3.2 m**. `assets/models/Salon.skp` se mantiene como fuente editable. Las mesas, recipientes y figuras interactivas siguen siendo objetos de Three.js/cannon-es y se colocan en el espacio libre del salón. El escenario es opaco y virtual: no usa cámara, passthrough ni realidad aumentada o mixta. Este tamaño virtual no modifica el límite Guardian del visor; el área segura física se configura en Meta Quest.
+
 
 ## Cómo se usa
 
@@ -45,6 +46,12 @@ No se necesita Node.js, npm, un proceso de compilación ni un servidor propio.
 
 La vista previa de escritorio sirve para observar la escena y la física, pero **no simula el seguimiento real de manos**. El `localhost` de la computadora tampoco es el `localhost` del visor.
 
+## Modelo del salón
+
+`Salon.glb` se carga mediante `GLTFLoader` del mismo paquete Three.js 0.187.0 que usa la aplicación. La URL se resuelve desde el módulo con `new URL('../../assets/models/Salon.glb', import.meta.url)`, por lo que funciona tanto en la raíz local como bajo `/vr-aula/` en GitHub Pages. El GLB incluye el piso, paredes, columnas, pizarrón, puerta y ventanas; sus texturas están embebidas. No contiene mesas de trabajo ni recipientes del reto.
+
+El GLB ya incluye en su matriz de nodo raiz la conversion de ejes desde SketchUp: el piso queda en XZ y las paredes crecen hacia +Y. La escena no le aplica otra rotacion. En tiempo de carga, `THREE.Box3.setFromObject` mide el nodo `piso_piso` despues de `updateMatrixWorld(true)`; su centro X/Z se lleva al origen y su cara superior queda en Y=0. La traslacion medida es aproximadamente (-3.75, 0, 4.3) m, sin escala adicional. Los colisionadores Cannon-es se derivan de los `Box3` transformados del piso y de cada pared. La posicion de escritorio queda cerca del area de actividad; en WebXR `local-floor` proporciona la altura real del visor, sin sumar un offset artificial. La prueba visual en Meta Quest 3 sigue pendiente.
+
 ## Tecnologías y carga de dependencias
 
 - HTML5 semántico y CSS3 para la portada.
@@ -66,7 +73,7 @@ La escena conserva su fuente de verdad física para cada pieza; el backend es la
 | `assets/css/site.css` | Estilos responsivos y accesibles de la página inicial. |
 | `assets/icons/favicon.svg` | Favicon local. |
 | `src/main.js` | Crea y conecta los módulos, coordina el ciclo de render y maneja errores y limpieza. |
-| `src/scene/labScene.js` | Construye el ambiente procedural, mesas, figuras, recipientes, iluminación y distribución aleatoria. |
+| `src/scene/labScene.js` | Carga `Salon.glb` con GLTFLoader, crea colisionadores simplificados del salón y genera las mesas, figuras, recipientes, iluminación y distribución aleatoria. |
 | `src/physics/physicsWorld.js` | Configura cannon-es, gravedad, materiales, paso fijo y sincronización entre cuerpos y mallas. |
 | `src/xr/session.js` | Comprueba la compatibilidad e inicia o termina la sesión `immersive-vr`. |
 | `src/xr/handTracking.js` | Obtiene poses de las manos, dibuja su representación y detecta la pinza con histéresis. |
@@ -80,7 +87,7 @@ La escena conserva su fuente de verdad física para cada pieza; el backend es la
 | `src/monitoring/classification.js` | Correspondencia estable entre las veinte piezas y los cuatro IDs SQL de contenedor. |
 | `src/monitoring/attemptSession.js` | Token solo en memoria, cola FIFO, UUID, reintentos, cancelación y finalización idempotentes. |
 
-La física y el renderizado se actualizan desde el ciclo de animación de Three.js. Las mallas visibles se sincronizan con sus cuerpos de cannon-es después del paso físico.
+La física y el renderizado se actualizan desde el ciclo de animación de Three.js. Las mallas visibles se sincronizan con sus cuerpos de cannon-es después del paso físico. El GLB se carga de forma asíncrona desde una URL relativa al módulo; la vista previa y WebXR usan la misma escena y el inicio queda bloqueado hasta que termina la carga. Si el archivo falta o no puede descargarse, se muestra el error y no se vuelve al salón procedural.
 
 ## Decisiones de física y reglas
 
@@ -117,7 +124,7 @@ Repositorio del proyecto: <https://github.com/LlanderalArteaga/Interaccion_virtu
 
 Página publicada: <https://llanderalarteaga.github.io/Interaccion_virtual/>
 
-La portada comprueba en tiempo de ejecución si el navegador ofrece `immersive-vr` y muestra un mensaje cuando la capacidad no está disponible. Esa comprobación no garantiza por sí sola que el seguimiento de manos esté activo: debe estar habilitado en Quest.
+La portada comprueba en tiempo de ejecución si el navegador ofrece `immersive-vr` y muestra un mensaje cuando la capacidad no está disponible. Durante la carga indica el progreso del GLB; si la ruta falla, presenta un mensaje visible con la ubicación esperada del modelo, sin sustituirlo por la escena anterior. Esa comprobación no garantiza por sí sola que el seguimiento de manos esté activo: debe estar habilitado en Quest.
 
 ## Ajustar el contenido
 
@@ -129,7 +136,7 @@ El número de piezas por categoría se define en el bucle de creación de piezas
 
 **Desarrollador y autor:** Axel Llanderal Arteaga.
 
-La escena, las figuras, las mesas, los recipientes, el panel, el marcador de recuperación y el confeti se generan en el código del proyecto. Los sonidos se sintetizan localmente con Web Audio. No se utilizan modelos externos ni se recopilan datos personales.
+El salón arquitectónico fue diseñado por el autor en SketchUp y está incluido como `assets/models/Salon.skp` (fuente editable) y `assets/models/Salon.glb` (modelo de ejecución, con texturas embebidas). Las figuras, mesas, recipientes, panel, marcador de recuperación y confeti se generan en el código del proyecto. Los sonidos se sintetizan localmente con Web Audio. No se recopilan datos personales.
 
 - Three.js — licencia MIT: <https://github.com/mrdoob/three.js>
 - cannon-es — licencia MIT: <https://github.com/pmndrs/cannon-es>

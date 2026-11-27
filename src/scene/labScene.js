@@ -1,5 +1,7 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { createTextPlane } from '../ui/canvasUi.js';
+import { createSalonArchitectureColliders, loadSalonArchitecture } from './salonArchitecture.js';
 import {
 	CANNON,
 	createBoxBody,
@@ -13,8 +15,8 @@ import {
 
 export const TABLETOP_Y = 0.75;
 const TABLE_SIZE = 0.68;
-const ROOM_SIZE = 7.2;
-const ROOM_HALF_SIZE = ROOM_SIZE / 2;
+export const SALON_MODEL_URL = new URL('../../assets/models/Salon.glb', import.meta.url);
+export const SALON_DIMENSIONS_METERS = Object.freeze({ width: 7.5, depth: 8.6, height: 3.2 });
 const OBJECT_MASS_KG = 0.18;
 const CATEGORY_SPECS = Object.freeze([
 	{ id: 'cube', name: 'CUBO', color: 0xe7a36d, geometry: () => new THREE.BoxGeometry(0.13, 0.13, 0.13), shape: () => new CANNON.Box(new CANNON.Vec3(0.065, 0.065, 0.065)), halfHeight: 0.065, radius: 0.092 },
@@ -36,7 +38,7 @@ const OBJECT_SLOTS = Object.freeze([
 	{ x: -0.11, z: 0.15 }, { x: 0.11, z: 0.15 }
 ]);
 
-export function createLabScene(previewElement) {
+export async function createLabScene(previewElement) {
 	if (!previewElement) throw new Error('No se encontró el contenedor de la vista previa 3D.');
 	const scene = new THREE.Scene();
 	// Ambiente opaco creado en Three.js: no usa cámara ni passthrough.
@@ -45,6 +47,9 @@ export function createLabScene(previewElement) {
 	const camera = new THREE.PerspectiveCamera(54, 1, 0.05, 18);
 	camera.position.set(0.1, 1.6, 2.4);
 	camera.lookAt(0.05, 0.7, -0.9);
+	console.info('[vr-aula] Camara de escritorio (m):', { position: camera.position.toArray(), target: [0.05, 0.7, -0.9] });
+	addLights(scene);
+	const salonGeometry = await loadSalonArchitecture(scene, loadSalonModel);
 
 	const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: 'high-performance' });
 	renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
@@ -56,10 +61,9 @@ export function createLabScene(previewElement) {
 	renderer.xr.setReferenceSpaceType('local-floor');
 	previewElement.appendChild(renderer.domElement);
 
-	addLights(scene);
 	const physicsWorld = createPhysicsWorld();
 	const physicsMaterials = createPhysicsMaterials(physicsWorld);
-	createRoom(scene, physicsWorld, physicsMaterials.surface);
+	createSalonArchitectureColliders(physicsWorld, physicsMaterials.surface, salonGeometry, createSalonColliders);
 	const stations = createStations(scene, physicsWorld, physicsMaterials.surface);
 	const bins = createBins(scene, physicsWorld, physicsMaterials.surface);
 	const pieces = createPieces(scene, physicsWorld, physicsMaterials.object);
@@ -103,6 +107,85 @@ export function createLabScene(previewElement) {
 	return app;
 }
 
+async function loadSalonModel(scene) {
+	const loadingText = document.querySelector('#loading-state span:last-child');
+	const loader = new GLTFLoader();
+	let gltf;
+	try {
+		gltf = await loader.loadAsync(SALON_MODEL_URL.href, event => {
+			if (!event.total || !loadingText) return;
+			const progress = Math.min(99, Math.round(event.loaded / event.total * 100));
+			loadingText.textContent = `Cargando Salon.glb... ${progress}%`;
+		});
+	} catch (error) {
+		throw new Error(`No se pudo cargar Salon.glb desde ${SALON_MODEL_URL.pathname}. Comprueba que el archivo este publicado junto al aula. ${error.message}`);
+	}
+	const model = gltf.scene;
+	model.updateMatrixWorld(true);
+	const floor = model.getObjectByName('piso_piso');
+	if (!floor) throw new Error('Salon.glb no contiene el nodo esperado piso_piso.');
+	const sourceFloorBounds = new THREE.Box3().setFromObject(floor);
+	if (sourceFloorBounds.isEmpty()) throw new Error('No se pudieron medir los limites de piso_piso.');
+	const sourceFloorSize = sourceFloorBounds.getSize(new THREE.Vector3());
+	if (Math.abs(sourceFloorSize.x - SALON_DIMENSIONS_METERS.width) > 0.02 || Math.abs(sourceFloorSize.z - SALON_DIMENSIONS_METERS.depth) > 0.02) {
+		throw new Error(`La orientacion/dimension medida del piso no coincide con ${SALON_DIMENSIONS_METERS.width} x ${SALON_DIMENSIONS_METERS.depth} m.`);
+	}
+	const sourceFloorCenter = sourceFloorBounds.getCenter(new THREE.Vector3());
+	const sourceFloorTopY = sourceFloorBounds.max.y;
+	// El nodo raiz glTF ya convierte el eje vertical de SketchUp a +Y. No aplicar otra rotacion.
+	model.position.set(-sourceFloorCenter.x, -sourceFloorTopY, -sourceFloorCenter.z);
+	model.updateMatrixWorld(true);
+	const modelBounds = new THREE.Box3().setFromObject(model);
+	const floorBounds = new THREE.Box3().setFromObject(floor);
+	const floorSurfaceY = floorBounds.max.y;
+	const wallBounds = ['pared_sur_pared_sur', 'pared_norte_pared_norte', 'pared_oeste_pared_oeste', 'pared_este_pared_este']
+		.map(name => {
+			const wall = model.getObjectByName(name);
+			if (!wall) throw new Error(`Salon.glb no contiene el nodo esperado ${name}.`);
+			return { name, bounds: new THREE.Box3().setFromObject(wall) };
+		});
+	const architectureBounds = floorBounds.clone();
+	for (const wall of wallBounds) architectureBounds.union(wall.bounds);
+	model.traverse(object => {
+		if (!object.isMesh) return;
+		object.castShadow = false;
+		object.receiveShadow = true;
+	});
+	model.name = 'SalonSketchUp';
+	scene.add(model);
+	logSalonDiagnostics(model, modelBounds, architectureBounds, floorBounds, floorSurfaceY, wallBounds);
+	return { modelBounds, architectureBounds, floorBounds, floorSurfaceY, wallBounds };
+}
+
+function logSalonDiagnostics(model, modelBounds, architectureBounds, floorBounds, floorSurfaceY, wallBounds) {
+	const size = modelBounds.getSize(new THREE.Vector3());
+	const architectureSize = architectureBounds.getSize(new THREE.Vector3());
+	const floorCenter = floorBounds.getCenter(new THREE.Vector3());
+	const rootNode = model.children[0];
+	console.groupCollapsed('[vr-aula] Diagnostico Salon.glb (Box3 mundial)');
+	console.info('Limites de todo el GLB (m):', modelBounds.min.toArray(), modelBounds.max.toArray());
+	console.info('Dimensiones de todo el GLB (m):', size.toArray());
+	console.info('Limites arquitectonicos piso/paredes (m):', architectureBounds.min.toArray(), architectureBounds.max.toArray());
+	console.info('Dimensiones arquitectonicas (m):', architectureSize.toArray());
+	console.info('Piso: bounds, centro X/Z y superficie superior Y (m):', {
+		min: floorBounds.min.toArray(), max: floorBounds.max.toArray(),
+		centerXZ: [floorCenter.x, floorCenter.z], topY: floorSurfaceY
+	});
+	console.info('Transformaciones GLTF y de centrado:', {
+		gltfRootMatrix: rootNode?.matrix.elements,
+		modelPosition: model.position.toArray(),
+		modelRotationRadians: model.rotation.toArray().slice(0, 3),
+		modelRotationDegrees: model.rotation.toArray().slice(0, 3).map(value => THREE.MathUtils.radToDeg(value))
+	});
+	console.table(wallBounds.map(({ name, bounds }) => ({
+		pared: name,
+		min: bounds.min.toArray().map(value => Number(value.toFixed(3))).join(', '),
+		max: bounds.max.toArray().map(value => Number(value.toFixed(3))).join(', '),
+		dimensiones: bounds.getSize(new THREE.Vector3()).toArray().map(value => Number(value.toFixed(3))).join(', ')
+	})));
+	console.groupEnd();
+}
+
 function addLights(scene) {
 	scene.add(new THREE.HemisphereLight(0xe5f6ef, 0x53635b, 2.15));
 	const key = new THREE.DirectionalLight(0xffedcf, 2.25);
@@ -123,83 +206,24 @@ function createPhysicsMaterials(world) {
 	return { surface, object };
 }
 
-function createRoom(scene, world, surfaceMaterial) {
-	const floor = new THREE.Mesh(
-		new THREE.PlaneGeometry(ROOM_SIZE, ROOM_SIZE),
-		new THREE.MeshStandardMaterial({ color: '#405b58', roughness: 0.94 })
-	);
-	floor.rotation.x = -Math.PI / 2;
-	floor.position.y = -0.01;
-	scene.add(floor);
-	const floorBody = new CANNON.Body({ mass: 0, material: surfaceMaterial });
-	floorBody.addShape(new CANNON.Plane());
-	floorBody.quaternion.setFromEuler(-Math.PI / 2, 0, 0);
-	floorBody.position.y = -0.01;
-	world.addBody(floorBody);
-
-	const grid = new THREE.GridHelper(ROOM_SIZE, 36, '#9ab9a8', '#627f76');
-	grid.position.y = 0.003;
-	grid.material.transparent = true;
-	grid.material.opacity = 0.28;
-	scene.add(grid);
-	const wallMaterial = new THREE.MeshStandardMaterial({ color: '#536d66', roughness: 0.9, side: THREE.DoubleSide });
-	addRoomWall(scene, world, wallMaterial, surfaceMaterial, { x: 0, y: 1.35, z: -ROOM_HALF_SIZE, width: ROOM_SIZE, height: 2.7, horizontal: true });
-	addRoomWall(scene, world, wallMaterial, surfaceMaterial, { x: 0, y: 1.35, z: ROOM_HALF_SIZE, width: ROOM_SIZE, height: 2.7, horizontal: true });
-	addRoomWall(scene, world, wallMaterial, surfaceMaterial, { x: -ROOM_HALF_SIZE, y: 1.35, z: 0, width: ROOM_SIZE, height: 2.7, horizontal: false });
-	addRoomWall(scene, world, wallMaterial, surfaceMaterial, { x: ROOM_HALF_SIZE, y: 1.35, z: 0, width: ROOM_SIZE, height: 2.7, horizontal: false });
-	addMakerLabDecor(scene);
-}
-
-// Ventanales estilizados y luminarias de color. Son decoración opaca, sin colisionadores:
-// las paredes físicas existentes siguen definiendo exactamente los límites del laboratorio.
-function addMakerLabDecor(scene) {
-	const frame = new THREE.MeshStandardMaterial({ color: '#263f3e', roughness: 0.55, metalness: 0.18 });
-	const glass = new THREE.MeshBasicMaterial({ color: '#a0d9cd' });
-	const glassShade = new THREE.MeshBasicMaterial({ color: '#81bcb6' });
-	const backWallZ = -ROOM_HALF_SIZE + 0.065;
-	for (const centerX of [-2.15, 0, 2.15]) {
-		const windowGroup = new THREE.Group();
-		windowGroup.position.set(centerX, 1.88, backWallZ);
-		const outer = new THREE.Mesh(new THREE.BoxGeometry(1.28, 0.78, 0.055), frame);
-		const pane = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.68, 0.018), glass);
-		pane.position.z = 0.038;
-		const mullion = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.68, 0.024), frame);
-		mullion.position.z = 0.052;
-		const sill = new THREE.Mesh(new THREE.BoxGeometry(1.28, 0.045, 0.09), frame);
-		sill.position.set(0, -0.405, 0.02);
-		windowGroup.add(outer, pane, mullion, sill);
-		// Banda de color para dar profundidad visual sin usar imágenes externas.
-		const accent = new THREE.Mesh(new THREE.BoxGeometry(1.16, 0.045, 0.022), glassShade);
-		accent.position.set(0, -0.20, 0.052);
-		windowGroup.add(accent);
-		scene.add(windowGroup);
+function createSalonColliders(world, surfaceMaterial, salonGeometry) {
+	const floorSize = salonGeometry.floorBounds.getSize(new THREE.Vector3());
+	const floorCenter = salonGeometry.floorBounds.getCenter(new THREE.Vector3());
+	const floorThickness = 0.1;
+	createBoxBody(world, {
+		position: { x: floorCenter.x, y: salonGeometry.floorSurfaceY - floorThickness / 2, z: floorCenter.z },
+		halfExtents: new CANNON.Vec3(floorSize.x / 2, floorThickness / 2, floorSize.z / 2),
+		material: surfaceMaterial
+	});
+	for (const { bounds } of salonGeometry.wallBounds) {
+		const wallSize = bounds.getSize(new THREE.Vector3());
+		const wallCenter = bounds.getCenter(new THREE.Vector3());
+		createBoxBody(world, {
+			position: wallCenter,
+			halfExtents: new CANNON.Vec3(wallSize.x / 2, wallSize.y / 2, wallSize.z / 2),
+			material: surfaceMaterial
+		});
 	}
-
-	const ceiling = new THREE.Mesh(
-		new THREE.PlaneGeometry(ROOM_SIZE, ROOM_SIZE),
-		new THREE.MeshStandardMaterial({ color: '#718780', roughness: 0.96, side: THREE.DoubleSide })
-	);
-	ceiling.rotation.x = Math.PI / 2;
-	ceiling.position.y = 2.72;
-	scene.add(ceiling);
-
-	const lampMaterial = new THREE.MeshBasicMaterial({ color: '#ffe9b5' });
-	for (const x of [-2.0, 0, 2.0]) {
-		const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.82, 0.025, 0.20), lampMaterial);
-		lamp.position.set(x, 2.68, -0.75);
-		scene.add(lamp);
-	}
-}
-
-function addRoomWall(scene, world, material, surfaceMaterial, spec) {
-	const wall = new THREE.Mesh(new THREE.PlaneGeometry(spec.width, spec.height), material);
-	wall.position.set(spec.x, spec.y, spec.z);
-	if (!spec.horizontal) wall.rotation.y = Math.PI / 2;
-	scene.add(wall);
-	const half = spec.horizontal
-		? new CANNON.Vec3(spec.width / 2, spec.height / 2, 0.06)
-		: new CANNON.Vec3(0.06, spec.height / 2, spec.width / 2);
-	createBoxBody(world, { position: spec, halfExtents: half, material: surfaceMaterial });
 }
 
 function createStations(scene, world, surfaceMaterial) {
