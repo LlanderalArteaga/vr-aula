@@ -2,7 +2,7 @@
 
 Laboratorio universitario de realidad virtual para clasificar figuras geométricas mediante seguimiento de manos y simulación de cuerpos rígidos. La persona toma cada figura con un gesto de pinza, la mueve y la suelta en el recipiente de su categoría. La gravedad, las colisiones y la fricción determinan cómo cae y se acomoda.
 
-**Autor:** Axel Llanderal Arteaga  
+**Autor:** Axel Llanderal Arteaga
 **Tipo de aplicación:** sitio web estático con una experiencia `immersive-vr`
 
 **Proyecto de continuidad:** amplía la práctica 3.1 de interacción virtual.
@@ -159,18 +159,10 @@ npm.cmd test
 
 Las pruebas mockean Fetch para validar contratos, doble inicio, clasificación, UUID, reintentos, orden de cola, aislamiento entre intentos, cancelación y finalización. También revisan que se mantengan los parámetros de reposo, gravedad, paso físico, categorías y distribución. No realizan solicitudes de escritura contra el backend ni RDS.
 
-## Publicación y prueba manual posterior
+## Publicación y validación confirmada
 
-1. Revisa `git status --short --branch` y ejecuta `npm.cmd test` en `practica-3-3`.
-2. Inspecciona el diff; conserva el repositorio existente y no agregues `.env`, tokens ni archivos de infraestructura.
-3. Cuando autorices la publicación, desde `vr-aula` agrega solo estos archivos y crea el commit:
+El aula está publicada en <https://llanderalarteaga.github.io/vr-aula/>. El usuario confirmó el funcionamiento del salón diseñado en SketchUp y cargado desde `assets/models/Salon.glb`, y pruebas de interacción desde Chrome con el emulador WebXR. La validación con Meta Quest 3 físicos sigue pendiente.
 
-   ```powershell
-   git add README.md package.json src/monitoring src/interaction/interactionController.js src/main.js src/scene/labScene.js src/state/labState.js src/ui/canvasUi.js src/ui/vrPanel.js tests
-   git commit -m "Integra el aula con monitoreo remoto"
-   ```
+La prueba integrada confirmada incluyó comunicación REST por `https://vr-proxy-five.vercel.app/api`, recepción de cambios por el dashboard vía WSS directo a EC2 y persistencia verificada en RDS. En el intento #14 se registraron 20 aciertos y 1 error; el #15 se canceló mediante `REINICIAR` después de 2 aciertos. Ver resultados y limitaciones consolidados en [`documentacion/PROGRESO.md`](../documentacion/PROGRESO.md).
 
-4. Este checkout no tenía remoto configurado al preparar esta integración. Cuando decidas publicar, configura `origin` con el repositorio de aula existente `https://github.com/LlanderalArteaga/Interaccion_virtual.git` si sigue siendo el destino correcto y publica la rama: `git push -u origin practica-3-3`. No inicialices otro repositorio.
-5. Abre un PR de `practica-3-3` hacia la rama configurada para GitHub Pages (`main`, si sigue configurada así), revisa y fusiona. Comprueba en **Settings → Pages** que use `/(root)`.
-6. Abre la URL de Pages en Chrome y en Meta Quest Browser; comprueba que COMENZAR espere la respuesta 201, que el WSS del dashboard reciba el nuevo intento y que cada evento se registre una vez.
-7. Verifica un error y una recuperación, una caída temporal de red con reintento del mismo UUID, cancelación por REINICIAR, finalización 20/20 y recuperación después de salir y reanudar VR. Marca como no probada cualquier interacción que no ejecutes en el visor.
+Para una publicación posterior, usa el repositorio de aula existente y el flujo ya configurado para GitHub Pages; comprueba el diff, ejecuta `npm.cmd test`, no incluyas `.env` ni tokens y conserva la rama/repositorio existente. No inicialices otro repositorio.
