@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { ApiError, VrApiClient } from '../src/monitoring/apiClient.js';
 import { AttemptSession } from '../src/monitoring/attemptSession.js';
 import { getClassificationForPiece, getContainerIdForBin } from '../src/monitoring/classification.js';
@@ -13,9 +14,11 @@ const confirmedEvent = (attemptId, event, correct = true, elapsed = 1234) => ({
 	id_evento: 1,
 	id_intento: attemptId,
 	codigo: event.codigo,
-	id_contenedor: event.id_contenedor,
+	tipo_objeto: ({ ESF: 'Esfera', CUB: 'Cubo', PIR: 'Pirámide', HEX: 'Prisma hexagonal' })[event.codigo.slice(0, 3)],
+	contenedor: ({ 1: 'Esferas', 2: 'Cubos', 3: 'Pirámides', 4: 'Prismas hexagonales' })[event.id_contenedor],
 	clave_evento: event.clave_evento,
-	es_correcto: correct,
+	es_correcto: correct ? 1 : 0,
+	fecha_hora: '2026-11-28T00:38:48.099Z',
 	tiempo_transcurrido_ms: elapsed
 });
 
@@ -109,6 +112,61 @@ test('normaliza el BOOLEAN de MySQL serializado como TINYINT 1/0', async () => {
 	assert.equal((await api.registerClassification(21, token, event)).es_correcto, false);
 });
 
+test('acepta la fila real plana de vw_historico_eventos sin id_contenedor y normaliza el ID validado por nombre', async () => {
+	const event = { codigo: 'ESF-01', id_contenedor: 1, clave_evento: '31fafed2-eedb-4c21-aa5c-2259449f412d' };
+	const row = {
+		id_evento: 207,
+		id_intento: 13,
+		clave_evento: event.clave_evento,
+		codigo: 'ESF-01',
+		tipo_objeto: 'Esfera',
+		contenedor: 'Esferas',
+		es_correcto: 1,
+		fecha_hora: '2026-11-28T00:38:48.099Z',
+		tiempo_transcurrido_ms: 183406
+	};
+	const api = new VrApiClient({ fetchImpl: async () => response(row, 201) });
+	const confirmed = await api.registerClassification(13, token, event);
+	assert.equal(confirmed.id_evento, 207);
+	assert.equal(confirmed.id_contenedor, 1);
+	assert.equal(confirmed.es_correcto, true);
+	assert.equal(row.id_contenedor, undefined, 'the server view does not expose this column');
+});
+
+test('valida respuestas reales de clasificación incorrecta y rechaza labels que no corresponden al ID enviado', async () => {
+	const event = { codigo: 'CUB-01', id_contenedor: 3, clave_evento: 'wrong-event' };
+	const row = confirmedEvent(13, event, false, 183406);
+	const api = new VrApiClient({ fetchImpl: async () => response(row, 201) });
+	const confirmed = await api.registerClassification(13, token, event);
+	assert.equal(confirmed.es_correcto, false);
+	assert.equal(confirmed.id_contenedor, 3);
+
+	const malformed = new VrApiClient({ fetchImpl: async () => response({ ...row, contenedor: 'Cubos' }, 201) });
+	await assert.rejects(malformed.registerClassification(13, token, event), error => error instanceof ApiError && error.code === 'invalid_response');
+});
+
+test('no desenvuelve estructuras anidadas que no pertenecen al contrato REST', async () => {
+	const event = { codigo: 'ESF-01', id_contenedor: 1, clave_evento: 'nested-event' };
+	const api = new VrApiClient({ fetchImpl: async () => response({ evento: 'clasificacion_registrada', datos_confirmados: confirmedEvent(13, event) }, 201) });
+	await assert.rejects(api.registerClassification(13, token, event), error => error instanceof ApiError && error.code === 'invalid_response');
+});
+
+test('la confirmación REST validada alimenta el conteo existente y bloquea solo aciertos confirmados', async () => {
+	const [main, interaction] = await Promise.all([
+		readFile(new URL('../src/main.js', import.meta.url), 'utf8'),
+		readFile(new URL('../src/interaction/interactionController.js', import.meta.url), 'utf8')
+	]);
+	assert.match(main, /onEventConfirmed:\s*\(event, detail\)\s*=>[\s\S]*interaction\.confirmClassification\(detail\.pieceId, event/);
+	const confirmation = interaction.slice(interaction.indexOf('\tconfirmClassification('), interaction.indexOf('\n\tconfirmAttemptFinalized('));
+	assert.match(confirmation, /this\.state\.score\.attempts \+= 1/);
+	assert.match(confirmation, /if \(event\.es_correcto\)[\s\S]*this\.#classifyPiece\(piece, event, now\)/);
+	assert.match(confirmation, /this\.state\.score\.errors \+= 1/);
+	const classifyPiece = interaction.slice(interaction.indexOf('\t#classifyPiece('), interaction.indexOf('\n\t#keepHeldPieceAboveTables('));
+	assert.match(classifyPiece, /if \(piece\.classified \|\| piece\.counted\) return/);
+	assert.match(classifyPiece, /piece\.classified = true/);
+	assert.match(classifyPiece, /piece\.counted = true/);
+});
+
 test('la resincronización al reanudar usa GET dashboard sin enviar el token', async () => {
 	let captured;
 	const client = new VrApiClient({ fetchImpl: async (url, init) => {
@@ -122,23 +180,43 @@ test('la resincronización al reanudar usa GET dashboard sin enviar el token', a
 	assert.equal(captured.init.headers.Authorization, undefined);
 });
 
-test('un reintento por desconexión conserva el mismo UUID y el mismo cuerpo', async () => {
+test('un POST confirmado en MySQL pero sin respuesta se confirma en el reintento idempotente con el mismo UUID', async () => {
 	let calls = 0;
 	const bodies = [];
+	let persistedRow;
+	let persistedEvents = 0;
+	const local = { aciertos: 0, errores: 0, piezasBloqueadas: new Set() };
 	const api = new VrApiClient({ fetchImpl: async (_url, init) => {
 		if (init.method === 'POST' && !init.body) return response(startPayload(), 201);
 		calls += 1;
 		bodies.push(JSON.parse(init.body));
-		if (calls === 1) throw new TypeError('offline');
-		return response(confirmedEvent(21, bodies.at(-1), true), 201);
+		if (calls === 1) {
+			// Simulate the stored procedure committing, followed by a lost HTTP response.
+			persistedRow = confirmedEvent(21, bodies.at(-1), true);
+			persistedEvents += 1;
+			throw new TypeError('response lost after commit');
+		}
+		// Same UUID returns the exact persisted row instead of inserting another event.
+		return response(persistedRow, 201);
 	} });
-	const session = new AttemptSession(api, {}, { uuid: () => 'uuid-fixed', retryBaseMs: 1, retryMaxMs: 1 });
+	const session = new AttemptSession(api, {
+		onEventConfirmed: event => {
+			if (event.es_correcto) {
+				local.aciertos += 1;
+				local.piezasBloqueadas.add(event.codigo);
+			} else local.errores += 1;
+		}
+	}, { uuid: () => '31fafed2-eedb-4c21-aa5c-2259449f412d', retryBaseMs: 1, retryMaxMs: 1 });
 	await session.startAttempt();
 	const promise = session.enqueueClassification({ pieceId: 'sphere-1', codigo: 'ESF-01', id_contenedor: 1 });
 	const confirmed = await promise;
-	assert.equal(confirmed.clave_evento, 'uuid-fixed');
+	assert.equal(confirmed.id_evento, 1);
+	assert.equal(confirmed.clave_evento, '31fafed2-eedb-4c21-aa5c-2259449f412d');
+	assert.equal(confirmed.id_contenedor, 1);
 	assert.equal(calls, 2);
 	assert.deepEqual(bodies[0], bodies[1]);
+	assert.equal(persistedEvents, 1);
+	assert.deepEqual(local, { aciertos: 1, errores: 0, piezasBloqueadas: new Set(['ESF-01']) });
 	assert.equal(session.pendingCount, 0);
 });
 

@@ -1,8 +1,8 @@
 const CATEGORY_CONTRACT = Object.freeze({
-	sphere: Object.freeze({ prefix: 'ESF', containerId: 1 }),
-	cube: Object.freeze({ prefix: 'CUB', containerId: 2 }),
-	pyramid: Object.freeze({ prefix: 'PIR', containerId: 3 }),
-	'hex-prism': Object.freeze({ prefix: 'HEX', containerId: 4 })
+	sphere: Object.freeze({ prefix: 'ESF', containerId: 1, objectName: 'Esfera', containerName: 'Esferas' }),
+	cube: Object.freeze({ prefix: 'CUB', containerId: 2, objectName: 'Cubo', containerName: 'Cubos' }),
+	pyramid: Object.freeze({ prefix: 'PIR', containerId: 3, objectName: 'Pirámide', containerName: 'Pirámides' }),
+	'hex-prism': Object.freeze({ prefix: 'HEX', containerId: 4, objectName: 'Prisma hexagonal', containerName: 'Prismas hexagonales' })
 });
 
 export function getClassificationForPiece(piece) {
@@ -19,5 +19,16 @@ export function getContainerIdForBin(binId) {
 	const contract = CATEGORY_CONTRACT[binId];
 	if (!contract) throw new TypeError('El recipiente no tiene una correspondencia válida con el esquema.');
 	return contract.containerId;
+}
+
+export function getContainerNameForId(containerId) {
+	const contract = Object.values(CATEGORY_CONTRACT).find(item => item.containerId === Number(containerId));
+	return contract?.containerName ?? null;
+}
+
+export function getObjectNameForCode(code) {
+	const prefix = /^([A-Z]+)-\d{2}$/.exec(String(code ?? ''))?.[1];
+	const contract = Object.values(CATEGORY_CONTRACT).find(item => item.prefix === prefix);
+	return contract?.objectName ?? null;
 }
 
